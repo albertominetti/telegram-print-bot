@@ -42,3 +42,5 @@ Thumbs.db
 *.log
 selected_printer
 selected_printer.tmp
+
+printer_bw.json

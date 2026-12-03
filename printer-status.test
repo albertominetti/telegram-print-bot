@@ -1,0 +1,10 @@
+{
+    OPERATION Get-Printer-Attributes
+    VERSION 1.1
+    GROUP operation-attributes-tag
+    ATTR charset attributes-charset utf-8
+    ATTR language attributes-natural-language en
+    ATTR uri printer-uri $uri
+    ATTR keyword requested-attributes printer-state,printer-state-reasons,printer-state-message,printer-impressions-completed,marker-names,marker-levels,printer-supply,printer-supply-description
+    STATUS successful-ok
+}
