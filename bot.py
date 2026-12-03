@@ -7,7 +7,9 @@ User sends a PDF → bot asks to confirm → prints on button tap.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
+import plistlib
 import os
 import re
 import socket
@@ -15,7 +17,7 @@ import subprocess
 import tempfile
 import time
 from dataclasses import dataclass
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 import img2pdf
 import pikepdf
@@ -282,6 +284,44 @@ def current_printer_label() -> str:
 
 
 _selected_printer = _load_selected_printer() or DEFAULT_PRINTER
+
+
+_BW_PATH = os.path.join(os.path.dirname(_SELECTED_PRINTER_PATH), "printer_bw.json")
+
+
+def load_bw_settings() -> dict[str, bool]:
+    try:
+        with open(_BW_PATH, encoding="utf-8") as fh:
+            settings = json.load(fh)
+        if isinstance(settings, dict):
+            return {name: mode for name, mode in settings.items() if type(mode) is bool}
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):
+        logger.exception("Could not load printer modes")
+    return {}
+
+
+_bw_settings = load_bw_settings()
+
+
+def save_bw_setting(printer: str, enabled: bool) -> None:
+    settings = {**_bw_settings, printer: enabled}
+    path = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=os.path.dirname(_BW_PATH), delete=False
+        ) as fh:
+            path = fh.name
+            json.dump(settings, fh)
+        os.replace(path, _BW_PATH)
+        _bw_settings.update(settings)
+    finally:
+        safe_unlink(path)
+
+
+def mode_label(enabled: bool) -> str:
+    return "B/W (grayscale)" if enabled else "Normal (queue defaults)"
 
 
 def is_authorized(user_id: int) -> bool:
@@ -586,6 +626,7 @@ def print_via_cups(
     printer: str,
     *,
     ignore_unreachable: bool = False,
+    monochrome: bool = False,
 ) -> tuple[bool, str]:
     state = inspect_cups_printer(printer)
     host = cups_probe_host(printer)
@@ -614,7 +655,10 @@ def print_via_cups(
 
     try:
         logger.info("CUPS submit printer=%s path=%s", printer, pdf_path)
-        result = run_cmd(["lp", "-d", printer, pdf_path], timeout=PRINT_TIMEOUT)
+        args = ["lp", "-d", printer]
+        if monochrome:
+            args.extend(["-o", "print-color-mode=monochrome"])
+        result = run_cmd([*args, pdf_path], timeout=PRINT_TIMEOUT)
         out = result.stdout.strip()
         err = result.stderr.strip()
         if result.returncode != 0:
@@ -634,11 +678,16 @@ def print_via_cups(
         return False, str(exc)
 
 
-def print_pdf(pdf_path: str, *, ignore_unreachable: bool = False) -> tuple[bool, str]:
-    printer = get_selected_printer()
-    if not printer:
-        return False, "No printer selected."
-    return print_via_cups(pdf_path, printer, ignore_unreachable=ignore_unreachable)
+def convert_to_grayscale(source: str, destination: str) -> None:
+    result = run_cmd([
+        "gs", "-q", "-dSAFER", "-dBATCH", "-dNOPAUSE", "-dPDFSTOPONERROR",
+        "-sDEVICE=pdfwrite", "-sColorConversionStrategy=Gray",
+        "-dProcessColorModel=/DeviceGray", "-dPreserveSeparation=false",
+        "-sOutputFile=" + destination, "-f", source,
+    ], timeout=120)
+    if result.returncode or not os.path.getsize(destination):
+        logger.error("Grayscale conversion failed: %s", (result.stderr or result.stdout).strip())
+        raise ValueError("Ghostscript did not produce a grayscale PDF")
 
 
 # ── Wake-on-LAN ──────────────────────────────────────────────────────────────
@@ -942,9 +991,15 @@ async def print_job(
 ) -> None:
     tmp_path: str | None = None
     converted_pdf_path: str | None = None
+    grayscale_path: str | None = None
     print_target: str | None = job.pdf_path
     who = user_ref(query.from_user)
-    printer = current_printer_label()
+    printer = get_selected_printer()
+    if not printer:
+        safe_unlink(job.pdf_path)
+        await query.edit_message_text("No printer selected.")
+        return
+    monochrome = _bw_settings.get(printer, False)
     wol = resolve_wol_target(printer)
     wake_task: asyncio.Task[tuple[bool, str]] | None = None
 
@@ -987,7 +1042,25 @@ async def print_job(
             else:
                 print_target = tmp_path
 
-        size = os.path.getsize(print_target) if print_target else 0
+        if monochrome:
+            await query.edit_message_text("Converting to black and white…")
+            try:
+                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tmp:
+                    grayscale_path = tmp.name
+                await asyncio.to_thread(convert_to_grayscale, print_target, grayscale_path)
+            except FileNotFoundError:
+                await query.edit_message_text("B/W conversion requires Ghostscript on the bot host.")
+                return
+            except subprocess.TimeoutExpired:
+                await query.edit_message_text("B/W conversion timed out.")
+                return
+            except (OSError, ValueError):
+                logger.exception("Could not convert %r to grayscale", job.file_name)
+                await query.edit_message_text("Could not convert this file to black and white.")
+                return
+            print_target = grayscale_path
+
+        size = os.path.getsize(print_target)
         logger.info(
             "Print sending %s file=%r bytes=%s printer=%s",
             who, job.file_name, size, printer,
@@ -1028,7 +1101,8 @@ async def print_job(
         )
 
         success, message = await asyncio.to_thread(
-            print_pdf, print_target, ignore_unreachable=ignore_unreachable,
+            print_via_cups, print_target, printer,
+            ignore_unreachable=ignore_unreachable, monochrome=monochrome,
         )
         if success:
             logger.info(
@@ -1064,16 +1138,155 @@ async def print_job(
                 await wake_task
             except (asyncio.CancelledError, Exception):
                 pass
-        safe_unlink(job.pdf_path, tmp_path, converted_pdf_path)
+        safe_unlink(job.pdf_path, tmp_path, converted_pdf_path, grayscale_path)
 
 
 # ── Handlers ─────────────────────────────────────────────────────────────────
 
 
+def query_printer_attributes(uri: str) -> dict:
+    test_file = os.path.join(os.path.dirname(_CONFIG_ENV), "printer-status.test")
+    try:
+        result = run_cmd(["ipptool", "-X", "-T", "3", uri, test_file], timeout=5)
+        if result.returncode:
+            return {}
+        tests = plistlib.loads(result.stdout.encode())["Tests"]
+        groups = tests[0]["ResponseAttributes"]
+        return {key: value for group in groups for key, value in group.items()}
+    except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, IndexError, TypeError):
+        return {}
+
+
+def attribute_values(attributes: dict, name: str) -> list:
+    value = attributes.get(name)
+    return value if isinstance(value, list) else [] if value is None else [value]
+
+
+def supply_levels(attributes: dict) -> list[str]:
+    names = attribute_values(attributes, "marker-names")
+    levels = attribute_values(attributes, "marker-levels")
+    if names and len(names) == len(levels):
+        return [
+            f"{name} ({level}%)" if type(level) is int and 0 <= level <= 100
+            else f"{name} (level unavailable)"
+            for name, level in zip(names, levels)
+        ]
+
+    supplies = attribute_values(attributes, "printer-supply")
+    descriptions = attribute_values(attributes, "printer-supply-description")
+    if len(supplies) != len(descriptions):
+        return [f"{name} (level unavailable)" for name in descriptions]
+    readings = []
+    for name, supply in zip(descriptions, supplies):
+        if isinstance(supply, bytes):
+            supply = supply.decode("utf-8", errors="replace")
+        fields = dict(re.findall(r"(unit|maxcapacity|level)=([^;]+)", str(supply)))
+        level, capacity = fields.get("level", ""), fields.get("maxcapacity", "")
+        if level.isascii() and level.isdecimal() and capacity.isascii() and capacity.isdecimal():
+            current, maximum = int(level), int(capacity)
+            if 0 <= current <= maximum and maximum:
+                readings.append(f"{name} ({100 * current / maximum:.0f}%)")
+                continue
+        readings.append(f"{name} (level unavailable)")
+    return readings
+
+
+def printer_status(printer: str) -> list[str]:
+    state = inspect_cups_printer(printer)
+    queue_status = state.problem or (f"Printing {state.printing}" if state.printing else "Idle")
+    lines = [f"CUPS queue: {queue_status}"]
+
+    uri = cups_device_uri(printer)
+    direct = bool(uri and urlparse(uri).scheme.lower() in {"ipp", "ipps"})
+    device = query_printer_attributes(uri) if direct else {}
+    if direct:
+        device_state = {3: "Idle", 4: "Printing", 5: "Stopped"}.get(device.get("printer-state"))
+        lines.append(f"Printer: {device_state or 'Status unavailable'}")
+    else:
+        host = cups_probe_host(printer)
+        if host:
+            lines.append(f"Share host: {'Reachable' if host_is_ready(host) else 'Unreachable'}")
+        lines.append("Printer: Status unavailable")
+
+    server = os.environ.get("CUPS_SERVER") or "localhost"
+    if server.startswith("/"):
+        server = "localhost"
+    queue = query_printer_attributes(f"ipp://{server}/printers/{quote(printer, safe='')}")
+    faults = dict.fromkeys(
+        str(reason)
+        for source in (device, queue)
+        for reason in attribute_values(source, "printer-state-reasons")
+        if reason != "none"
+    )
+    details = list(faults)
+    for detail in (device.get("printer-state-message"), state.extra_msg):
+        if detail and detail not in details and detail not in queue_status:
+            details.append(detail)
+    if details:
+        lines.append(f"Details: {', '.join(details)}")
+    levels = supply_levels(device) or supply_levels(queue)
+    lines.append(f"Supplies: {', '.join(levels) if levels else 'Unavailable'}")
+    count = next(
+        (value for source in (device, queue)
+         if type(value := source.get("printer-impressions-completed")) is int and value >= 0),
+        None,
+    )
+    lines.append(f"Total printed sides: {count:,}" if count is not None else "Total printed sides: Unavailable")
+    return lines
+
+
+async def bw_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        await update.message.reply_text("You are not authorized to use this bot.")
+        return
+    printer = get_selected_printer()
+    if not printer:
+        await update.message.reply_text("No printer selected.")
+        return
+    args = context.args or []
+    if not args:
+        index = PRINTERS.index(printer)
+        enabled = _bw_settings.get(printer, False)
+        await update.message.reply_text(
+            f"{printer} · {mode_label(enabled)}\n"
+            "On converts PDFs and images to grayscale. Off uses the printer’s defaults.",
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("✓ On" if enabled else "On", callback_data=f"bw:{index}:on"),
+                InlineKeyboardButton("Off" if enabled else "✓ Off", callback_data=f"bw:{index}:off"),
+            ]]),
+        )
+        return
+    if len(args) != 1 or args[0].lower() not in {"on", "off"}:
+        await update.message.reply_text("Use /bw, /bw on, or /bw off.")
+        return
+    try:
+        save_bw_setting(printer, args[0].lower() == "on")
+    except OSError:
+        logger.exception("Could not save B/W mode for %s", printer)
+        await update.message.reply_text("Could not save the printer mode.")
+        return
+    await update.message.reply_text(f"{printer} · {mode_label(_bw_settings.get(printer, False))}\n"
+                                    "Use /bw on or /bw off to change this printer’s mode.")
+
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not is_authorized(update.effective_user.id):
+        await update.message.reply_text("You are not authorized to use this bot.")
+        return
+    printer = get_selected_printer()
+    if not printer:
+        await update.message.reply_text("No printer selected.")
+        return
+    mode = mode_label(_bw_settings.get(printer, False))
+    lines = await asyncio.to_thread(printer_status, printer)
+    await update.message.reply_text("\n".join([f"Selected printer: {printer}", f"Mode: {mode}", *lines])[:4000])
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.message.reply_text(
         "👋 Hi! Send me a PDF and I'll ask you before printing it.\n"
-        "Use /printer to choose the printer everyone prints to."
+        "Use /printer to choose a printer, /bw on or /bw off to set its mode, "
+        "and /status to check it."
     )
 
 
@@ -1198,6 +1411,22 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await query.edit_message_text("❌ Print cancelled.")
         return
 
+    if query.data.startswith("bw:"):
+        match = re.fullmatch(r"bw:([0-9]+):(on|off)", query.data)
+        printer = get_selected_printer()
+        if not match or printer not in PRINTERS or match[1] != str(PRINTERS.index(printer)):
+            await query.edit_message_text("This menu is out of date. Use /bw again.")
+            return
+        enabled = match[2] == "on"
+        try:
+            save_bw_setting(printer, enabled)
+        except OSError:
+            logger.exception("Could not save B/W mode for %s", printer)
+            await query.edit_message_text("Could not save the printer mode. Use /bw to retry.")
+            return
+        await query.edit_message_text(f"{printer} · {mode_label(enabled)}")
+        return
+
     if query.data.startswith("printer:"):
         try:
             index = int(query.data.split(":", 1)[1])
@@ -1241,6 +1470,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
 BOT_COMMANDS = [
     BotCommand("start", "How to use this bot"),
     BotCommand("printer", "Choose the printer everyone prints to"),
+    BotCommand("bw", "Show or change the selected printer’s B/W mode"),
+    BotCommand("status", "Show the selected printer’s status"),
 ]
 
 
@@ -1274,6 +1505,8 @@ def main() -> None:
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("printer", printer_cmd))
+    app.add_handler(CommandHandler("bw", bw_cmd))
+    app.add_handler(CommandHandler("status", status_cmd))
     app.add_handler(MessageHandler(filters.Document.ALL | filters.PHOTO, handle_document))
     app.add_handler(CallbackQueryHandler(handle_callback))
 

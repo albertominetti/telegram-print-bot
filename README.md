@@ -9,12 +9,14 @@ A Telegram bot that receives PDFs and images, asks for confirmation, and sends t
 - A Telegram bot token from [@BotFather](https://t.me/BotFather)
 - System tools used at runtime:
   - **CUPS:** `lp` (`cups-client` on Debian/Ubuntu)
+  - **B/W printing:** Ghostscript (`gs`) converts PDFs to grayscale.
+  - **Printer telemetry:** `ipptool` queries standard IPP attributes.
   - **PDF checks:** handled in Python via `pikepdf` (no extra system packages)
 
 On Debian/Ubuntu:
 
 ```bash
-sudo apt install cups-client
+sudo apt install cups-client cups-ipp-utils ghostscript
 ```
 
 ## Installation
@@ -145,6 +147,8 @@ Keep `config.env` out of version control (it is listed in `.gitignore`). Restric
 
 5. **Commands** — registered with Telegram on startup (the `/` menu in the chat):
    - `/start` shows a short welcome message.
+   - `/bw on` enables grayscale printing for the selected queue. `/bw off` uses the queue defaults. `/bw` shows the current mode and offers On and Off buttons. Each queue’s setting applies to everyone and survives restarts in `printer_bw.json`. The service user needs write access to the project directory to save it.
+   - `/status` shows the selected queue, its mode, availability, supply levels, and total printed sides when available. Windows shares may hide readings, and some printers block monochrome jobs when color toner is empty. The status check does not wake a sleeping host.
    - `/printer` lists the queues from `PRINTERS`. Tapping one sets the printer **for every user**. The choice is written to `selected_printer` next to the bot so it survives restarts.
 
 6. **Logging** — INFO-level logs go to stdout/stderr (journal when run under systemd). Each print request is logged from receive → confirm/cancel → CUPS result, with user id, file name, size, and printer. HTTP client noise from `httpx` is suppressed.
